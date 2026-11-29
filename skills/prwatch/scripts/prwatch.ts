@@ -1,6 +1,7 @@
 /**
  * 1 つの PR の会話コメント・review・review コメントを gh api で polling し、
- * 指定ロール宛てのメッセージ (行頭が `@<login> <role>`) を検知したら JSON を 1 つ出力して終了する。
+ * 本人が行頭に `@<login> <宛先>` と書いたメッセージを検知したら JSON を 1 つ出力して終了する。
+ * 宛先が自分のロールかどうかは呼び出し元のエージェントが判断する。
  * @example node prwatch.ts --pr https://github.com/OWNER/REPO/pull/123 --role プランナー
  */
 
@@ -37,6 +38,7 @@ export interface WatchOptions {
   maxConsecutiveErrors: number
   pr: PrRef
   role: string
+  seen: ReadonlySet<string>
   since: string
   timeoutSec: number
 }
@@ -56,6 +58,7 @@ export interface CliOptions {
   intervalSec: number
   pr: PrRef
   role: string
+  seen: ReadonlySet<string>
   since: string
   timeoutSec: number
 }
@@ -72,6 +75,8 @@ const MAX_PAGES = 50
 const MIN_INTERVAL_SEC = 10
 const DEFAULT_INTERVAL_SEC = 60
 const DEFAULT_MAX_CONSECUTIVE_ERRORS = 5
+// 取得の完了順や API への反映遅れで後から見えるメッセージを拾うため、再開位置を巻き戻す幅
+const RESUME_OVERLAP_MS = 5 * 60 * 1000
 // 再試行しても結果が変わらない応答。403 / 429 は rate limit の可能性があるので含めない
 const FATAL_HTTP_STATUSES = new Set([400, 401, 404, 410, 422])
 const NAME_PATTERN = /^[A-Za-z0-9_.-]+$/u
@@ -80,13 +85,14 @@ const FENCE_OPEN_PATTERN = /^ {0,3}(?<marker>`{3,}|~{3,})/u
 const FENCE_CLOSE_PATTERN = /^ {0,3}(?<marker>`{3,}|~{3,})\s*$/u
 const INDENTED_CODE_PATTERN = /^(?: {4}|\t)/u
 const SENDER_LINE_PATTERN = /^\s*<!--\s*prwatch:msg\s+from=(?<from>[^\s<>=]+)\s*-->\s*$/u
+const SEEN_KEY_PATTERN = /^(?:issue_comment|review|review_comment):\d+$/u
 const HTTP_STATUS_PATTERN = /HTTP (?<status>\d{3})/u
 const PR_URL_PATTERN =
   /^https:\/\/github\.com\/(?<owner>[^/]+)\/(?<repo>[^/]+)\/pull\/(?<num>\d+)(?:[/?#].*)?$/u
 const PR_SHORTHAND_PATTERN = /^(?<owner>[^/\s#]+)\/(?<repo>[^/\s#]+)#(?<num>\d+)$/u
 
 const USAGE = `usage: node prwatch.ts --pr <PR URL | OWNER/REPO#N> --role <role>
-  [--author <login>] [--since <ISO 8601>] [--interval <sec>] [--timeout <sec>]`
+  [--since <ISO 8601>] [--seen <kind:id,...>] [--author <login>] [--interval <sec>] [--timeout <sec>]`
 
 export class UsageError extends Error {
   public constructor(message: string) {
@@ -128,8 +134,6 @@ export const parsePrRef = (input: string): PrRef => {
   }
   return { number: prNumber, owner, repo }
 }
-
-export const buildTrigger = (author: string, role: string): string => `@${author} ${role}`
 
 interface Fence {
   char: string
@@ -192,21 +196,31 @@ export const visibleLines = (body: string): string[] => {
   return body.split(/\r?\n/u).filter((line) => isVisibleLine(state, line))
 }
 
-// 日本語 IME で入力した全角スペース (U+3000) や連続空白を半角 1 つと同一視する
-const normalizeSpace = (text: string): string => text.replaceAll(/\s+/gu, ' ').trim()
+// 全角の ＠ や英数字、全角スペース (U+3000)、連続空白の違いを吸収する
+const normalizeText = (text: string): string =>
+  text.normalize('NFKC').replaceAll(/\s+/gu, ' ').trim()
 
-const isAddressLine = (line: string, author: string, role: string): boolean => {
-  const [mention = '', name = ''] = normalizeSpace(line).split(' ')
-  // login は大文字小文字を区別しないが、ロール名は完全一致で比較する
-  return mention.toLowerCase() === `@${author.toLowerCase()}` && name === role
+const addressedRole = (line: string, author: string): string | null => {
+  const [mention = '', role = ''] = normalizeText(line).split(' ')
+  if (mention.toLowerCase() !== `@${author.toLowerCase()}` || role === '') {
+    return null
+  }
+  return role
 }
 
+const isString = (value: string | null): value is string => value !== null
+
 /**
- * 行頭 (先頭空白は無視) が `@<author> <role>` で、直後が空白か行末の行があれば true。
+ * 行頭 (先頭空白は無視) が `@<author> <宛先>` の行から宛先の語を重複なく集める。
  * 引用 (`> `)・コードブロック・HTML コメント内・文中の言及は宛先として扱わない。
  */
-export const isAddressedTo = (body: string, author: string, role: string): boolean =>
-  visibleLines(body).some((line) => isAddressLine(line, author, role))
+export const addressedRoles = (body: string, author: string): string[] => [
+  ...new Set(
+    visibleLines(body)
+      .map((line) => addressedRole(line, author))
+      .filter(isString)
+  ),
+]
 
 /** 空行を除いた最終行が `<!-- prwatch:msg from=<role> -->` ならその role を返す */
 export const readSenderRole = (body: string): string | null => {
@@ -217,8 +231,19 @@ export const readSenderRole = (body: string): string | null => {
   return namedGroup(SENDER_LINE_PATTERN, lastLine, 'from')
 }
 
+const sameRole = (left: string, right: string): boolean =>
+  normalizeText(left).toLowerCase() === normalizeText(right).toLowerCase()
+
+export const isSentByRole = (body: string, role: string): boolean => {
+  const sender = readSenderRole(body)
+  return sender !== null && sameRole(sender, role)
+}
+
 export const isNewerThan = (createdAt: string, since: string): boolean =>
   Date.parse(createdAt) > Date.parse(since)
+
+export const commentKey = (comment: Pick<PrComment, 'id' | 'kind'>): string =>
+  `${comment.kind}:${comment.id}`
 
 const readString = (record: Record<string, unknown>, key: string): string => {
   const value = record[key]
@@ -401,7 +426,7 @@ const byCreatedAt = (left: PrComment, right: PrComment): number =>
 
 export const selectMatches = (
   comments: PrComment[],
-  options: Pick<WatchOptions, 'author' | 'role' | 'since'>
+  options: Pick<WatchOptions, 'author' | 'role' | 'seen' | 'since'>
 ): PrComment[] => {
   const author = options.author.toLowerCase()
   return comments
@@ -410,10 +435,48 @@ export const selectMatches = (
         comment.author.toLowerCase() === author &&
         comment.authorType !== 'Bot' &&
         isNewerThan(comment.createdAt, options.since) &&
-        readSenderRole(comment.body) !== options.role &&
-        isAddressedTo(comment.body, options.author, options.role)
+        !options.seen.has(commentKey(comment)) &&
+        !isSentByRole(comment.body, options.role) &&
+        addressedRoles(comment.body, options.author).length > 0
     )
     .toSorted(byCreatedAt)
+}
+
+export interface ResumeCursor {
+  nextSince: string
+  seen: string[]
+}
+
+const laterOf = (left: string, right: string): string => {
+  if (Date.parse(right) > Date.parse(left)) {
+    return right
+  }
+  return left
+}
+
+export interface PollSnapshot {
+  comments: PrComment[]
+  matches: PrComment[]
+  startedMs: number
+}
+
+/**
+ * 再開位置を「poll 開始時刻から RESUME_OVERLAP_MS 前」(ただし元の since より前には戻さない) にし、
+ * その範囲で処理済みのメッセージを seen として引き継ぐ。最新の一致時刻を再開位置にすると、
+ * 別 endpoint の取得完了後に作られたそれより古いメッセージを永久に飛ばしてしまう。
+ * seen から外すのは、今回取得できて作成日時が再開位置以前と確認できたものだけにする。
+ * 取得できなかったもの (削除やページ巡回中のずれ) まで外すと、次の poll で再配信されるため。
+ */
+export const nextCursor = (
+  options: Pick<WatchOptions, 'seen' | 'since'>,
+  { comments, matches, startedMs }: PollSnapshot
+): ResumeCursor => {
+  const nextSince = laterOf(options.since, new Date(startedMs - RESUME_OVERLAP_MS).toISOString())
+  const settled = new Set(
+    comments.filter((comment) => !isNewerThan(comment.createdAt, nextSince)).map(commentKey)
+  )
+  const seen = [...options.seen, ...matches.map(commentKey)].filter((key) => !settled.has(key))
+  return { nextSince, seen: [...new Set(seen)].toSorted() }
 }
 
 export const fetchPrState = async (
@@ -448,31 +511,39 @@ export const isFatalError = (error: Error): boolean => {
 
 const prLabel = (pr: PrRef): string => `${pr.owner}/${pr.repo}#${pr.number}`
 
-const toOutputComment = (comment: PrComment): Record<string, unknown> => ({
-  author: comment.author,
-  body: comment.body,
-  created_at: comment.createdAt,
-  from: readSenderRole(comment.body),
-  id: comment.id,
-  kind: comment.kind,
-  line: comment.line,
-  path: comment.path,
-  reply_to_id: comment.replyToId,
-  url: comment.url,
-})
+const toOutputComment =
+  (author: string) =>
+  (comment: PrComment): Record<string, unknown> => ({
+    addressed_roles: addressedRoles(comment.body, author),
+    author: comment.author,
+    body: comment.body,
+    created_at: comment.createdAt,
+    from: readSenderRole(comment.body),
+    id: comment.id,
+    kind: comment.kind,
+    line: comment.line,
+    path: comment.path,
+    reply_to_id: comment.replyToId,
+    url: comment.url,
+  })
 
 type PollResult =
   | { kind: 'closed'; merged: boolean }
-  | { kind: 'matched'; matches: PrComment[] }
+  | { cursor: ResumeCursor; kind: 'matched'; matches: PrComment[] }
   | { kind: 'none' }
 
 const pollOnce = async (deps: WatchDeps, options: WatchOptions): Promise<PollResult> => {
+  const startedMs = deps.now()
   const prState = await fetchPrState(deps.gh, options.pr)
   const comments = await fetchComments(deps.gh, options.pr, options.since)
   const matches = selectMatches(comments, options)
   // close と同時に投稿されたメッセージを取りこぼさないよう、一致があればそちらを優先する
   if (matches.length > 0) {
-    return { kind: 'matched', matches }
+    return {
+      cursor: nextCursor(options, { comments, matches, startedMs }),
+      kind: 'matched',
+      matches,
+    }
   }
   if (prState.state === 'closed') {
     return { kind: 'closed', merged: prState.merged }
@@ -493,25 +564,23 @@ const emit = (state: LoopState, payload: Record<string, unknown>): void => {
   )
 }
 
-const lastCreatedAt = (matches: PrComment[], fallback: string): string => {
-  const last = matches.at(-1)
-  if (typeof last !== 'object') {
-    return fallback
-  }
-  return last.createdAt
-}
+const unchangedCursor = (options: WatchOptions): Record<string, unknown> => ({
+  next_since: options.since,
+  seen: [...options.seen].toSorted(),
+})
 
 const finish = (state: LoopState, result: PollResult): number | null => {
   if (result.kind === 'matched') {
     emit(state, {
-      matches: result.matches.map(toOutputComment),
-      next_since: lastCreatedAt(result.matches, state.options.since),
+      matches: result.matches.map(toOutputComment(state.options.author)),
+      next_since: result.cursor.nextSince,
+      seen: result.cursor.seen,
       status: 'matched',
     })
     return EXIT_MATCHED
   }
   if (result.kind === 'closed') {
-    emit(state, { merged: result.merged, next_since: state.options.since, status: 'closed' })
+    emit(state, { merged: result.merged, ...unchangedCursor(state.options), status: 'closed' })
     return EXIT_PR_CLOSED
   }
   return null
@@ -560,7 +629,7 @@ const settle = (state: LoopState, result: PollResult | Error): number | null => 
 const waitOrTimeout = async (state: LoopState): Promise<number | null> => {
   const remaining = state.deadline - state.deps.now()
   if (remaining <= 0) {
-    emit(state, { next_since: state.options.since, status: 'timeout' })
+    emit(state, { ...unchangedCursor(state.options), status: 'timeout' })
     return EXIT_TIMEOUT
   }
   await state.deps.sleep(Math.min(state.options.intervalSec * 1000, remaining))
@@ -590,7 +659,7 @@ const computeDeadline = (options: WatchOptions, deps: WatchDeps): number => {
 
 export const watch = async (options: WatchOptions, deps: WatchDeps): Promise<number> => {
   deps.stderr(
-    `Watching ${prLabel(options.pr)} for messages to "${buildTrigger(options.author, options.role)}" (since ${options.since})\n`
+    `Watching ${prLabel(options.pr)} as ${options.role} for messages addressed "@${options.author} ..." (since ${options.since}, seen ${options.seen.size})\n`
   )
   return pollLoop({
     consecutiveErrors: 0,
@@ -615,6 +684,7 @@ const CLI_OPTIONS = {
   interval: { type: 'string' },
   pr: { type: 'string' },
   role: { type: 'string' },
+  seen: { type: 'string' },
   since: { type: 'string' },
   timeout: { type: 'string' },
 } as const
@@ -669,6 +739,18 @@ const parseSince = (value: string | undefined, nowMs: number): string => {
   return new Date(sinceMs).toISOString()
 }
 
+const parseSeen = (value: string | undefined): ReadonlySet<string> => {
+  if (typeof value !== 'string') {
+    return new Set()
+  }
+  const keys = value.split(',').filter((key) => key !== '')
+  const invalid = keys.find((key) => !SEEN_KEY_PATTERN.test(key))
+  if (typeof invalid === 'string') {
+    throw new UsageError(`--seen の要素が不正です (kind:id の形式): ${invalid}`)
+  }
+  return new Set(keys)
+}
+
 export const parseCliArgs = (argv: string[], nowMs: number): CliOptions => {
   const values = readCliValues(argv)
   if (typeof values.pr !== 'string') {
@@ -679,6 +761,7 @@ export const parseCliArgs = (argv: string[], nowMs: number): CliOptions => {
     intervalSec: parseInterval(values.interval),
     pr: parsePrRef(values.pr),
     role: parseRole(values.role),
+    seen: parseSeen(values.seen),
     since: parseSince(values.since, nowMs),
     timeoutSec: parseSeconds(values.timeout, 'timeout', 0),
   }
@@ -793,6 +876,29 @@ const issueCommentFixture = (
 
 type FakeResponse = unknown[] | (() => unknown)
 
+const resolveFake = (handler: FakeResponse, params: URLSearchParams): unknown => {
+  if (typeof handler === 'function') {
+    return handler()
+  }
+  if ((params.get('page') ?? '1') !== '1') {
+    return []
+  }
+  return handler
+}
+
+const updatedAtOf = (item: Record<string, unknown>): string =>
+  readString(item, 'updated_at') || readString(item, 'created_at')
+
+// GitHub と同じく、issue コメントの since は updated_at で絞る
+const applyIssueSince = (value: unknown, since: string | null): unknown => {
+  if (since === null || !Array.isArray(value)) {
+    return value
+  }
+  return value.filter(
+    (item) => !isRecord(item) || Date.parse(updatedAtOf(item)) >= Date.parse(since)
+  )
+}
+
 const fakeGh =
   (responses: Record<string, FakeResponse>): GhApi =>
   async (endpoint) => {
@@ -800,14 +906,12 @@ const fakeGh =
     if (!Object.hasOwn(responses, path)) {
       throw new Error(`unexpected endpoint: ${endpoint}`)
     }
-    const handler = responses[path]
-    if (typeof handler === 'function') {
-      return JSON.stringify(handler())
+    const params = new URLSearchParams(query)
+    const value = resolveFake(responses[path], params)
+    if (path.endsWith('/issues/7/comments')) {
+      return JSON.stringify(applyIssueSince(value, params.get('since')))
     }
-    if ((new URLSearchParams(query).get('page') ?? '1') !== '1') {
-      return '[]'
-    }
-    return JSON.stringify(handler)
+    return JSON.stringify(value)
   }
 
 const prEndpoints = (
@@ -856,6 +960,7 @@ const testOptions: WatchOptions = {
   maxConsecutiveErrors: 3,
   pr: testPr,
   role: 'プランナー',
+  seen: new Set(),
   since: testSince,
   timeoutSec: 3600,
 }
@@ -873,6 +978,27 @@ const commentFixture = (partial: Partial<PrComment>): PrComment => ({
   url: '',
   ...partial,
 })
+
+// review の取得が会話コメントの取得より後に終わり、その間に会話コメントが作られた状況を再現する
+const lateIssueCommentFixture = (): { gh: GhApi; issueComments: { list: unknown[] } } => {
+  const issueComments: { list: unknown[] } = { list: [] }
+  const review = {
+    body: '@octo プランナー review から',
+    id: 5,
+    state: 'COMMENTED',
+    submitted_at: '2026-11-29T00:06:00Z',
+    user: { login: 'octo', type: 'User' },
+  }
+  const gh = fakeGh({
+    ...prEndpoints(() => issueComments.list),
+    'repos/octo/demo/pulls/7/reviews': [review],
+  })
+  return { gh, issueComments }
+}
+
+const isAddressed = (body: string): boolean => addressedRoles(body, 'octo').length > 0
+
+const parseOutput = (deps: RecordingDeps): unknown => JSON.parse(deps.out.join(''))
 
 if (import.meta.vitest) {
   const { describe, expect, it } = import.meta.vitest
@@ -892,49 +1018,41 @@ if (import.meta.vitest) {
     })
   })
 
-  describe('isAddressedTo', () => {
-    const addressed = (body: string, role = 'プランナー'): boolean =>
-      isAddressedTo(body, 'octo', role)
-
-    it('行頭の @login ロールに一致する', () => {
-      expect(addressed('@octo プランナー 相談があります')).toBe(true)
-      expect(addressed('前置き\n  @octo プランナー')).toBe(true)
+  describe('addressedRoles', () => {
+    it('行頭の @login に続く宛先の語を重複なく集める', () => {
+      expect(addressedRoles('@octo プランナー 相談があります', 'octo')).toEqual(['プランナー'])
+      expect(
+        addressedRoles('前置き\n  @octo planner\n@octo ワーカー\n@octo planner', 'octo')
+      ).toEqual(['planner', 'ワーカー'])
     })
 
-    it('全角スペース・連続空白・login の大文字小文字の違いを同一視する', () => {
-      expect(addressed('@Octo　プランナー　相談')).toBe(true)
-      expect(addressed('@octo   プランナー\r\n本文')).toBe(true)
+    it('全角・半角、全角スペース、連続空白、login の大文字小文字を吸収する', () => {
+      expect(addressedRoles('＠Ｏｃｔｏ　ﾌﾟﾗﾝﾅｰ　相談', 'octo')).toEqual(['プランナー'])
+      expect(addressedRoles('@octo   Planner\r\n本文', 'OCTO')).toEqual(['Planner'])
     })
 
-    it('ロール名は完全一致で比較する', () => {
-      expect(addressed('@octo PLANNER', 'planner')).toBe(false)
-      expect(addressed('@octo planner', 'planner')).toBe(true)
-      expect(addressed('@octo プランナ 相談')).toBe(false)
-      expect(addressed('@octo プランナーズ')).toBe(false)
-      expect(addressed('@octo ワーカー 実装して')).toBe(false)
-      expect(addressed('@octo2 プランナー')).toBe(false)
+    it('宛先の語がない行・別の login・文中・引用は対象外', () => {
+      expect(isAddressed('@octo')).toBe(false)
+      expect(isAddressed('@octo2 プランナー')).toBe(false)
+      expect(isAddressed('ねえ @octo プランナー 相談')).toBe(false)
+      expect(isAddressed('> @octo プランナー 相談')).toBe(false)
     })
 
-    it('文中・引用は宛先として扱わない', () => {
-      expect(addressed('ねえ @octo プランナー 相談')).toBe(false)
-      expect(addressed('> @octo プランナー 相談')).toBe(false)
-    })
-
-    it('コードブロックと HTML コメントの中は宛先として扱わない', () => {
-      expect(addressed('```\n@octo プランナー\n```')).toBe(false)
-      expect(addressed('```\nx\n```\n@octo プランナー')).toBe(true)
-      expect(addressed('```\n~~~\n@octo プランナー\n```')).toBe(false)
-      expect(addressed('````\n```\n@octo プランナー\n````')).toBe(false)
-      expect(addressed('~~~\n@octo プランナー')).toBe(false)
-      expect(addressed('    @octo プランナー')).toBe(false)
-      expect(addressed('\t@octo プランナー')).toBe(false)
-      expect(addressed('<!--\n@octo プランナー\n-->')).toBe(false)
-      expect(addressed('<!-- x -->\n@octo プランナー')).toBe(true)
-      expect(addressed('<!--\nx\n-->\n@octo プランナー')).toBe(true)
+    it('コードブロックと HTML コメントの中は対象外', () => {
+      expect(isAddressed('```\n@octo プランナー\n```')).toBe(false)
+      expect(isAddressed('```\nx\n```\n@octo プランナー')).toBe(true)
+      expect(isAddressed('```\n~~~\n@octo プランナー\n```')).toBe(false)
+      expect(isAddressed('````\n```\n@octo プランナー\n````')).toBe(false)
+      expect(isAddressed('~~~\n@octo プランナー')).toBe(false)
+      expect(isAddressed('    @octo プランナー')).toBe(false)
+      expect(isAddressed('\t@octo プランナー')).toBe(false)
+      expect(isAddressed('<!--\n@octo プランナー\n-->')).toBe(false)
+      expect(isAddressed('<!-- x -->\n@octo プランナー')).toBe(true)
+      expect(isAddressed('<!--\nx\n-->\n@octo プランナー')).toBe(true)
     })
   })
 
-  describe('readSenderRole', () => {
+  describe('readSenderRole / isSentByRole', () => {
     it('空行を除いた最終行の prwatch:msg から from を読む', () => {
       expect(readSenderRole('本文\n\n<!-- prwatch:msg from=ワーカー -->\n\n')).toBe('ワーカー')
       expect(readSenderRole('<!--prwatch:msg  from=planner-->')).toBe('planner')
@@ -955,6 +1073,13 @@ if (import.meta.vitest) {
       expect(readSenderRole('@octo プランナー 相談')).toBeNull()
       expect(readSenderRole('<!-- prwatch:msg -->')).toBeNull()
       expect(readSenderRole('')).toBeNull()
+    })
+
+    it('送り手のロールは全角・半角と大文字小文字を吸収して比べる', () => {
+      expect(isSentByRole('x\n<!-- prwatch:msg from=Planner -->', 'planner')).toBe(true)
+      expect(isSentByRole('x\n<!-- prwatch:msg from=ﾌﾟﾗﾝﾅｰ -->', 'プランナー')).toBe(true)
+      expect(isSentByRole('x\n<!-- prwatch:msg from=ワーカー -->', 'プランナー')).toBe(false)
+      expect(isSentByRole('@octo プランナー', 'プランナー')).toBe(false)
     })
   })
 
@@ -1019,7 +1144,7 @@ if (import.meta.vitest) {
   })
 
   describe('selectMatches', () => {
-    it('author・since・Bot・自ロール発信で絞り込み、作成順に並べる', () => {
+    it('author・since・seen・Bot・自ロール発信・宛先の有無で絞り込み、作成順に並べる', () => {
       const result = selectMatches(
         [
           commentFixture({ createdAt: '2026-11-29T00:03:00Z', id: 1 }),
@@ -1029,18 +1154,63 @@ if (import.meta.vitest) {
           commentFixture({ authorType: 'Bot', id: 5 }),
           commentFixture({ body: '関係ないコメント', id: 6 }),
           commentFixture({
-            body: '@octo プランナー 自分宛て\n<!-- prwatch:msg from=プランナー -->',
+            body: '@octo ワーカー 自分が送った依頼\n<!-- prwatch:msg from=プランナー -->',
             id: 7,
           }),
           commentFixture({
-            body: '@octo プランナー 質問です\n<!-- prwatch:msg from=ワーカー -->',
+            body: '@octo planner 質問です\n<!-- prwatch:msg from=ワーカー -->',
             createdAt: '2026-11-29T00:04:00Z',
             id: 8,
           }),
+          commentFixture({
+            body: '@octo ワーカー 実装して',
+            createdAt: '2026-11-29T00:05:00Z',
+            id: 9,
+          }),
+          commentFixture({ id: 10 }),
         ],
-        testOptions
+        { ...testOptions, seen: new Set(['issue_comment:10']) }
       )
-      expect(result.map((comment) => comment.id)).toEqual([2, 1, 8])
+      expect(result.map((comment) => comment.id)).toEqual([2, 1, 8, 9])
+    })
+  })
+
+  describe('nextCursor', () => {
+    const startedMs = Date.parse('2026-11-29T00:10:00Z')
+    const comments = [
+      commentFixture({ createdAt: '2026-11-29T00:04:00Z', id: 1 }),
+      commentFixture({ createdAt: '2026-11-29T00:06:00Z', id: 2 }),
+      commentFixture({ createdAt: '2026-11-29T00:07:00Z', id: 3 }),
+      commentFixture({ createdAt: '2026-11-29T00:08:00Z', id: 4 }),
+    ]
+
+    it('poll 開始の 5 分前を再開位置にし、再開位置以前と確認できた処理済みを seen から外す', () => {
+      const [, second, third] = comments
+      expect(
+        nextCursor(
+          { seen: new Set(['issue_comment:1', 'issue_comment:3']), since: testSince },
+          { comments, matches: [second, third], startedMs }
+        )
+      ).toEqual({
+        nextSince: '2026-11-29T00:05:00.000Z',
+        seen: ['issue_comment:2', 'issue_comment:3'],
+      })
+    })
+
+    it('今回取得できなかった処理済みは seen に残す', () => {
+      expect(
+        nextCursor(
+          { seen: new Set(['review:99']), since: testSince },
+          { comments, matches: [], startedMs }
+        )
+      ).toEqual({ nextSince: '2026-11-29T00:05:00.000Z', seen: ['review:99'] })
+    })
+
+    it('元の since より前には戻さない', () => {
+      const since = '2026-11-29T00:07:30.000Z'
+      expect(
+        nextCursor({ seen: new Set(), since }, { comments, matches: comments.slice(3), startedMs })
+      ).toEqual({ nextSince: since, seen: ['issue_comment:4'] })
     })
   })
 
@@ -1101,7 +1271,7 @@ if (import.meta.vitest) {
   })
 
   describe('watch', () => {
-    it('一致するメッセージが現れるまで polling し、JSON を出して 0 で終わる', async () => {
+    it('宛先付きのメッセージが現れるまで polling し、JSON を出して 0 で終わる', async () => {
       const counter = { polls: 0 }
       const deps = recordingDeps(
         fakeGh(
@@ -1113,7 +1283,7 @@ if (import.meta.vitest) {
             return [
               issueCommentFixture(
                 2,
-                '@octo　プランナー 相談があります\n<!-- prwatch:msg from=ワーカー -->'
+                '@octo　planner 相談があります\n<!-- prwatch:msg from=ワーカー -->'
               ),
             ]
           })
@@ -1121,9 +1291,10 @@ if (import.meta.vitest) {
       )
       expect(await watch(testOptions, deps)).toBe(EXIT_MATCHED)
       expect(deps.sleeps).toEqual([60_000, 60_000])
-      expect(JSON.parse(deps.out.join(''))).toEqual({
+      expect(parseOutput(deps)).toEqual({
         matches: [
           expect.objectContaining({
+            addressed_roles: ['planner'],
             author: 'octo',
             from: 'ワーカー',
             id: 2,
@@ -1131,11 +1302,38 @@ if (import.meta.vitest) {
             reply_to_id: null,
           }),
         ],
-        next_since: '2026-11-29T00:01:00Z',
+        next_since: testSince,
         pr: 'octo/demo#7',
         role: 'プランナー',
+        seen: ['issue_comment:2'],
         status: 'matched',
       })
+    })
+
+    it('別 endpoint の取得後に作られた古いメッセージも、再開後に拾う', async () => {
+      const { gh, issueComments } = lateIssueCommentFixture()
+      const first = recordingDeps(gh, Date.parse('2026-11-29T00:06:10Z'))
+      expect(await watch(testOptions, first)).toBe(EXIT_MATCHED)
+      expect(parseOutput(first)).toEqual(
+        expect.objectContaining({ next_since: '2026-11-29T00:01:10.000Z', seen: ['review:5'] })
+      )
+
+      issueComments.list = [
+        issueCommentFixture(9, '@octo プランナー 遅れて見えた', '2026-11-29T00:05:30Z'),
+      ]
+      const second = recordingDeps(gh, Date.parse('2026-11-29T00:07:10Z'))
+      const resumed = {
+        ...testOptions,
+        seen: new Set(['review:5']),
+        since: '2026-11-29T00:01:10.000Z',
+      }
+      expect(await watch(resumed, second)).toBe(EXIT_MATCHED)
+      expect(parseOutput(second)).toEqual(
+        expect.objectContaining({
+          matches: [expect.objectContaining({ id: 9, kind: 'issue_comment' })],
+          seen: ['issue_comment:9', 'review:5'],
+        })
+      )
     })
 
     it('review コメントの一致には path と reply_to_id を含める', async () => {
@@ -1156,7 +1354,7 @@ if (import.meta.vitest) {
         })
       )
       expect(await watch(testOptions, deps)).toBe(EXIT_MATCHED)
-      expect(JSON.parse(deps.out.join(''))).toEqual(
+      expect(parseOutput(deps)).toEqual(
         expect.objectContaining({
           matches: [
             expect.objectContaining({
@@ -1171,14 +1369,16 @@ if (import.meta.vitest) {
       )
     })
 
-    it('timeout で status=timeout を出して 8 で終わる', async () => {
+    it('timeout で status=timeout を出して 8 で終わり、再開位置は変えない', async () => {
       const deps = recordingDeps(fakeGh(prEndpoints(() => [])))
-      expect(await watch({ ...testOptions, timeoutSec: 90 }, deps)).toBe(EXIT_TIMEOUT)
+      const options = { ...testOptions, seen: new Set(['review:1']), timeoutSec: 90 }
+      expect(await watch(options, deps)).toBe(EXIT_TIMEOUT)
       expect(deps.sleeps).toEqual([60_000, 30_000])
-      expect(JSON.parse(deps.out.join(''))).toEqual({
+      expect(parseOutput(deps)).toEqual({
         next_since: testSince,
         pr: 'octo/demo#7',
         role: 'プランナー',
+        seen: ['review:1'],
         status: 'timeout',
       })
     })
@@ -1193,9 +1393,7 @@ if (import.meta.vitest) {
         )
       )
       expect(await watch(testOptions, deps)).toBe(EXIT_PR_CLOSED)
-      expect(JSON.parse(deps.out.join(''))).toEqual(
-        expect.objectContaining({ merged: true, status: 'closed' })
-      )
+      expect(parseOutput(deps)).toEqual(expect.objectContaining({ merged: true, status: 'closed' }))
     })
 
     it('close 済みでも一致があれば matched を優先する', async () => {
@@ -1282,6 +1480,7 @@ if (import.meta.vitest) {
         intervalSec: 60,
         pr: testPr,
         role: 'プランナー',
+        seen: new Set(),
         since: '2026-11-29T11:59:59.999Z',
         timeoutSec: 0,
       })
@@ -1297,6 +1496,8 @@ if (import.meta.vitest) {
             'octo',
             '--since',
             '2026-11-29T09:00:00+09:00',
+            '--seen',
+            'issue_comment:1,review:2,review_comment:3',
             '--interval',
             '30',
             '--timeout',
@@ -1308,10 +1509,12 @@ if (import.meta.vitest) {
         expect.objectContaining({
           author: 'octo',
           intervalSec: 30,
+          seen: new Set(['issue_comment:1', 'review:2', 'review_comment:3']),
           since: '2026-11-29T00:00:00.000Z',
           timeoutSec: 600,
         })
       )
+      expect(parseCliArgs([...base, '--seen', ''], now).seen).toEqual(new Set())
     })
 
     it('不正な引数を UsageError にする', () => {
@@ -1322,6 +1525,7 @@ if (import.meta.vitest) {
       expect(() => parseCliArgs([...base, '--interval', '5'], now)).toThrow('10 秒以上')
       expect(() => parseCliArgs([...base, '--timeout', '-1'], now)).toThrow(UsageError)
       expect(() => parseCliArgs([...base, '--since', 'yesterday'], now)).toThrow('ISO 8601')
+      expect(() => parseCliArgs([...base, '--seen', 'issue:1'], now)).toThrow('--seen')
       expect(() => parseCliArgs([...base, '--author', 'a b'], now)).toThrow('--author')
       expect(() => parseCliArgs([...base, '--unknown', 'x'], now)).toThrow(UsageError)
     })
@@ -1341,7 +1545,7 @@ if (import.meta.vitest) {
       )
       const argv = ['--pr', 'octo/demo#7', '--role', 'プランナー', '--timeout', '600']
       expect(await main(argv, deps)).toBe(EXIT_MATCHED)
-      expect(deps.err[0]).toContain('"@octo プランナー"')
+      expect(deps.err[0]).toContain('"@octo ..."')
     })
   })
 }
