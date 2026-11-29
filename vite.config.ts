@@ -54,6 +54,7 @@ export default {
       'skills/*/scripts/http-fetch*.ts',
       'skills/dataviz-svg/scripts/vl2svg.ts',
       'skills/imgedit-sharp/scripts/edit-image.ts',
+      'skills/prwatch/scripts/prwatch.ts',
       '.codex/hooks/**/*.ts',
     ],
     // scripts/ の契約テストは 1 ケースごとに bash / fake CLI の子プロセスを起動する。
