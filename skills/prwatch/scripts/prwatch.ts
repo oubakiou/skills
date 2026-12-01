@@ -1,6 +1,7 @@
 /**
  * 1 つの PR の会話コメント・review・review コメントを gh api で polling し、
- * 本人が行頭に `@<login> <宛先>` と書いたメッセージを検知したら JSON を 1 つ出力して終了する。
+ * 行頭に `@<login> <宛先>` と書かれたメッセージを検知したら JSON を 1 つ出力して終了する。
+ * 投稿者は制限しないため、PR にコメントできる誰の投稿にも反応する。
  * 宛先が自分のロールかどうかは呼び出し元のエージェントが判断する。
  * @example node prwatch.ts --pr https://github.com/OWNER/REPO/pull/123 --role プランナー
  */
@@ -21,7 +22,6 @@ export interface PrRef {
 
 export interface PrComment {
   author: string
-  authorType: string
   body: string
   createdAt: string
   id: number
@@ -33,8 +33,8 @@ export interface PrComment {
 }
 
 export interface WatchOptions {
-  author: string
   intervalSec: number
+  login: string
   maxConsecutiveErrors: number
   pr: PrRef
   role: string
@@ -54,8 +54,8 @@ export interface WatchDeps {
 }
 
 export interface CliOptions {
-  author: string | null
   intervalSec: number
+  login: string | null
   pr: PrRef
   role: string
   seen: ReadonlySet<string>
@@ -92,7 +92,7 @@ const PR_URL_PATTERN =
 const PR_SHORTHAND_PATTERN = /^(?<owner>[^/\s#]+)\/(?<repo>[^/\s#]+)#(?<num>\d+)$/u
 
 const USAGE = `usage: node prwatch.ts --pr <PR URL | OWNER/REPO#N> --role <role>
-  [--since <ISO 8601>] [--seen <kind:id,...>] [--author <login>] [--interval <sec>] [--timeout <sec>]`
+  [--since <ISO 8601>] [--seen <kind:id,...>] [--login <login>] [--interval <sec>] [--timeout <sec>]`
 
 export class UsageError extends Error {
   public constructor(message: string) {
@@ -200,9 +200,9 @@ export const visibleLines = (body: string): string[] => {
 const normalizeText = (text: string): string =>
   text.normalize('NFKC').replaceAll(/\s+/gu, ' ').trim()
 
-const addressedRole = (line: string, author: string): string | null => {
+const addressedRole = (line: string, login: string): string | null => {
   const [mention = '', role = ''] = normalizeText(line).split(' ')
-  if (mention.toLowerCase() !== `@${author.toLowerCase()}` || role === '') {
+  if (mention.toLowerCase() !== `@${login.toLowerCase()}` || role === '') {
     return null
   }
   return role
@@ -211,13 +211,13 @@ const addressedRole = (line: string, author: string): string | null => {
 const isString = (value: string | null): value is string => value !== null
 
 /**
- * 行頭 (先頭空白は無視) が `@<author> <宛先>` の行から宛先の語を重複なく集める。
+ * 行頭 (先頭空白は無視) が `@<login> <宛先>` の行から宛先の語を重複なく集める。
  * 引用 (`> `)・コードブロック・HTML コメント内・文中の言及は宛先として扱わない。
  */
-export const addressedRoles = (body: string, author: string): string[] => [
+export const addressedRoles = (body: string, login: string): string[] => [
   ...new Set(
     visibleLines(body)
-      .map((line) => addressedRole(line, author))
+      .map((line) => addressedRole(line, login))
       .filter(isString)
   ),
 ]
@@ -276,7 +276,6 @@ const baseComment = (
   const user = readUser(raw)
   return {
     author: readString(user, 'login'),
-    authorType: readString(user, 'type'),
     body: readString(raw, 'body'),
     createdAt,
     id,
@@ -426,21 +425,17 @@ const byCreatedAt = (left: PrComment, right: PrComment): number =>
 
 export const selectMatches = (
   comments: PrComment[],
-  options: Pick<WatchOptions, 'author' | 'role' | 'seen' | 'since'>
-): PrComment[] => {
-  const author = options.author.toLowerCase()
-  return comments
+  options: Pick<WatchOptions, 'login' | 'role' | 'seen' | 'since'>
+): PrComment[] =>
+  comments
     .filter(
       (comment) =>
-        comment.author.toLowerCase() === author &&
-        comment.authorType !== 'Bot' &&
         isNewerThan(comment.createdAt, options.since) &&
         !options.seen.has(commentKey(comment)) &&
         !isSentByRole(comment.body, options.role) &&
-        addressedRoles(comment.body, options.author).length > 0
+        addressedRoles(comment.body, options.login).length > 0
     )
     .toSorted(byCreatedAt)
-}
 
 export interface ResumeCursor {
   nextSince: string
@@ -512,9 +507,9 @@ export const isFatalError = (error: Error): boolean => {
 const prLabel = (pr: PrRef): string => `${pr.owner}/${pr.repo}#${pr.number}`
 
 const toOutputComment =
-  (author: string) =>
+  (login: string) =>
   (comment: PrComment): Record<string, unknown> => ({
-    addressed_roles: addressedRoles(comment.body, author),
+    addressed_roles: addressedRoles(comment.body, login),
     author: comment.author,
     body: comment.body,
     created_at: comment.createdAt,
@@ -572,7 +567,7 @@ const unchangedCursor = (options: WatchOptions): Record<string, unknown> => ({
 const finish = (state: LoopState, result: PollResult): number | null => {
   if (result.kind === 'matched') {
     emit(state, {
-      matches: result.matches.map(toOutputComment(state.options.author)),
+      matches: result.matches.map(toOutputComment(state.options.login)),
       next_since: result.cursor.nextSince,
       seen: result.cursor.seen,
       status: 'matched',
@@ -657,9 +652,14 @@ const computeDeadline = (options: WatchOptions, deps: WatchDeps): number => {
   return Infinity
 }
 
+export const startupWarning = (options: Pick<WatchOptions, 'login' | 'pr'>): string =>
+  `注意: ${prLabel(options.pr)} にコメントできるすべてのアカウントの投稿に反応します。` +
+  `行頭に "@${options.login} <ロール>" と書けば、本人以外 (他のユーザーや Devin などの Bot) でもこの watcher を起動できます。\n`
+
 export const watch = async (options: WatchOptions, deps: WatchDeps): Promise<number> => {
+  deps.stderr(startupWarning(options))
   deps.stderr(
-    `Watching ${prLabel(options.pr)} as ${options.role} for messages addressed "@${options.author} ..." (since ${options.since}, seen ${options.seen.size})\n`
+    `Watching ${prLabel(options.pr)} as ${options.role} for messages addressed "@${options.login} ..." (since ${options.since}, seen ${options.seen.size})\n`
   )
   return pollLoop({
     consecutiveErrors: 0,
@@ -680,8 +680,8 @@ const parseSeconds = (value: string | undefined, name: string, fallback: number)
 }
 
 const CLI_OPTIONS = {
-  author: { type: 'string' },
   interval: { type: 'string' },
+  login: { type: 'string' },
   pr: { type: 'string' },
   role: { type: 'string' },
   seen: { type: 'string' },
@@ -706,14 +706,14 @@ const parseRole = (role: string | undefined): string => {
   return role
 }
 
-const parseAuthor = (author: string | undefined): string | null => {
-  if (typeof author !== 'string') {
+const parseLogin = (login: string | undefined): string | null => {
+  if (typeof login !== 'string') {
     return null
   }
-  if (!NAME_PATTERN.test(author)) {
-    throw new UsageError(`--author が不正です: ${author}`)
+  if (!NAME_PATTERN.test(login)) {
+    throw new UsageError(`--login が不正です: ${login}`)
   }
-  return author
+  return login
 }
 
 const parseInterval = (value: string | undefined): number => {
@@ -757,8 +757,8 @@ export const parseCliArgs = (argv: string[], nowMs: number): CliOptions => {
     throw new UsageError('--pr は必須です')
   }
   return {
-    author: parseAuthor(values.author),
     intervalSec: parseInterval(values.interval),
+    login: parseLogin(values.login),
     pr: parsePrRef(values.pr),
     role: parseRole(values.role),
     seen: parseSeen(values.seen),
@@ -802,16 +802,16 @@ const readLogin = (parsed: unknown): string => {
   return ''
 }
 
-const resolveAuthor = async (gh: GhApi, author: string | null): Promise<string> => {
-  if (author !== null) {
-    return author
+const resolveLogin = async (gh: GhApi, login: string | null): Promise<string> => {
+  if (login !== null) {
+    return login
   }
   const parsed = parseJson(await gh('user'), 'user')
-  const login = readLogin(parsed)
-  if (!NAME_PATTERN.test(login)) {
+  const authenticated = readLogin(parsed)
+  if (!NAME_PATTERN.test(authenticated)) {
     throw new Error('gh の認証ユーザーを取得できませんでした')
   }
-  return login
+  return authenticated
 }
 
 const defaultDeps: WatchDeps = {
@@ -841,8 +841,8 @@ export const main = async (argv: string[], deps: WatchDeps = defaultDeps): Promi
     deps.stderr(`${cli.message}\n${USAGE}\n`)
     return EXIT_USAGE
   }
-  const author = await resolveAuthor(deps.gh, cli.author)
-  return watch({ ...cli, author, maxConsecutiveErrors: DEFAULT_MAX_CONSECUTIVE_ERRORS }, deps)
+  const login = await resolveLogin(deps.gh, cli.login)
+  return watch({ ...cli, login, maxConsecutiveErrors: DEFAULT_MAX_CONSECUTIVE_ERRORS }, deps)
 }
 
 // import.meta.main は Node 24.2 未満にないため使わない。
@@ -955,8 +955,8 @@ const recordingDeps = (gh: GhApi, startMs = 0): RecordingDeps => {
 
 // 回帰で一致しなくなっても fake の sleep で無限ループしないよう、テストでは必ず有限の timeout を使う
 const testOptions: WatchOptions = {
-  author: 'octo',
   intervalSec: 60,
+  login: 'octo',
   maxConsecutiveErrors: 3,
   pr: testPr,
   role: 'プランナー',
@@ -967,7 +967,6 @@ const testOptions: WatchOptions = {
 
 const commentFixture = (partial: Partial<PrComment>): PrComment => ({
   author: 'octo',
-  authorType: 'User',
   body: '@octo プランナー 相談',
   createdAt: '2026-11-29T00:01:00Z',
   id: 0,
@@ -1144,14 +1143,18 @@ if (import.meta.vitest) {
   })
 
   describe('selectMatches', () => {
-    it('author・since・seen・Bot・自ロール発信・宛先の有無で絞り込み、作成順に並べる', () => {
+    it('since・seen・自ロール発信・宛先の有無で絞り込み、投稿者は問わずに作成順に並べる', () => {
       const result = selectMatches(
         [
           commentFixture({ createdAt: '2026-11-29T00:03:00Z', id: 1 }),
-          commentFixture({ author: 'OCTO', createdAt: '2026-11-29T00:02:00Z', id: 2 }),
-          commentFixture({ author: 'mallory', id: 3 }),
+          commentFixture({ author: 'mallory', createdAt: '2026-11-29T00:02:00Z', id: 2 }),
+          commentFixture({
+            author: 'devin-ai-integration[bot]',
+            createdAt: '2026-11-29T00:02:30Z',
+            id: 3,
+          }),
           commentFixture({ createdAt: testSince, id: 4 }),
-          commentFixture({ authorType: 'Bot', id: 5 }),
+          commentFixture({ body: '@someone プランナー 別の login 宛て', id: 5 }),
           commentFixture({ body: '関係ないコメント', id: 6 }),
           commentFixture({
             body: '@octo ワーカー 自分が送った依頼\n<!-- prwatch:msg from=プランナー -->',
@@ -1171,7 +1174,7 @@ if (import.meta.vitest) {
         ],
         { ...testOptions, seen: new Set(['issue_comment:10']) }
       )
-      expect(result.map((comment) => comment.id)).toEqual([2, 1, 8, 9])
+      expect(result.map((comment) => comment.id)).toEqual([2, 3, 1, 8, 9])
     })
   })
 
@@ -1476,8 +1479,8 @@ if (import.meta.vitest) {
 
     it('既定値を補い、既定の since は起動した秒の直前にする', () => {
       expect(parseCliArgs(base, now)).toEqual({
-        author: null,
         intervalSec: 60,
+        login: null,
         pr: testPr,
         role: 'プランナー',
         seen: new Set(),
@@ -1492,7 +1495,7 @@ if (import.meta.vitest) {
         parseCliArgs(
           [
             ...base,
-            '--author',
+            '--login',
             'octo',
             '--since',
             '2026-11-29T09:00:00+09:00',
@@ -1507,8 +1510,8 @@ if (import.meta.vitest) {
         )
       ).toEqual(
         expect.objectContaining({
-          author: 'octo',
           intervalSec: 30,
+          login: 'octo',
           seen: new Set(['issue_comment:1', 'review:2', 'review_comment:3']),
           since: '2026-11-29T00:00:00.000Z',
           timeoutSec: 600,
@@ -1526,8 +1529,12 @@ if (import.meta.vitest) {
       expect(() => parseCliArgs([...base, '--timeout', '-1'], now)).toThrow(UsageError)
       expect(() => parseCliArgs([...base, '--since', 'yesterday'], now)).toThrow('ISO 8601')
       expect(() => parseCliArgs([...base, '--seen', 'issue:1'], now)).toThrow('--seen')
-      expect(() => parseCliArgs([...base, '--author', 'a b'], now)).toThrow('--author')
       expect(() => parseCliArgs([...base, '--unknown', 'x'], now)).toThrow(UsageError)
+    })
+
+    it('不正な --login と、廃止した --author を UsageError にする', () => {
+      expect(() => parseCliArgs([...base, '--login', 'a b'], now)).toThrow('--login')
+      expect(() => parseCliArgs([...base, '--author', 'octo'], now)).toThrow(UsageError)
     })
   })
 
@@ -1538,14 +1545,16 @@ if (import.meta.vitest) {
       expect(deps.err.join('')).toContain('usage: node prwatch.ts')
     })
 
-    it('--author 省略時は gh の認証ユーザーを使う', async () => {
+    it('--login 省略時は gh の認証ユーザーを使い、起動時に注意文言を出す', async () => {
       const deps = recordingDeps(
         fakeGh(prEndpoints(() => [issueCommentFixture(2, '@octo プランナー 相談')])),
         Date.parse(testSince)
       )
       const argv = ['--pr', 'octo/demo#7', '--role', 'プランナー', '--timeout', '600']
       expect(await main(argv, deps)).toBe(EXIT_MATCHED)
-      expect(deps.err[0]).toContain('"@octo ..."')
+      expect(deps.err[0]).toBe(startupWarning({ login: 'octo', pr: testPr }))
+      expect(deps.err[0]).toContain('すべてのアカウントの投稿に反応します')
+      expect(deps.err[1]).toContain('"@octo ..."')
     })
   })
 }
