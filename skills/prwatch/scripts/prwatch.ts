@@ -827,16 +827,30 @@ const readLogin = (parsed: unknown): string => {
   return ''
 }
 
-const resolveLogin = async (gh: GhApi, login: string | null): Promise<string> => {
-  if (login !== null) {
-    return login
-  }
+const fetchAuthenticatedLogin = async (gh: GhApi): Promise<string> => {
   const parsed = parseJson(await gh('user'), 'user')
   const authenticated = readLogin(parsed)
   if (!NAME_PATTERN.test(authenticated)) {
-    throw new Error('gh の認証ユーザーを取得できませんでした')
+    throw new Error('応答に login がありません')
   }
   return authenticated
+}
+
+// GitHub App のトークン (Devin や GitHub Actions など) では GET /user が 403 になり、認証ユーザーを決められない。
+// 推測で補うと別人宛ての呼びかけを待ち続けるため、--login の指定を求める引数エラーにする。
+const resolveLogin = async (gh: GhApi, login: string | null): Promise<string | UsageError> => {
+  if (login !== null) {
+    return login
+  }
+  try {
+    return await fetchAuthenticatedLogin(gh)
+  } catch (error) {
+    return new UsageError(
+      `gh の認証ユーザーを取得できませんでした (${formatError(error)})。` +
+        'GitHub App のトークン (Devin や GitHub Actions など) では取得できないため、' +
+        '--login <呼びかけに使う login> を指定してください'
+    )
+  }
 }
 
 const defaultDeps: WatchDeps = {
@@ -867,6 +881,10 @@ export const main = async (argv: string[], deps: WatchDeps = defaultDeps): Promi
     return EXIT_USAGE
   }
   const login = await resolveLogin(deps.gh, cli.login)
+  if (login instanceof UsageError) {
+    deps.stderr(`${login.message}\n${USAGE}\n`)
+    return EXIT_USAGE
+  }
   return watch({ ...cli, login, maxConsecutiveErrors: DEFAULT_MAX_CONSECUTIVE_ERRORS }, deps)
 }
 
@@ -1623,6 +1641,40 @@ if (import.meta.vitest) {
   })
 
   describe('main', () => {
+    it('gh api user が使えないトークンでは --login を求める引数エラーにする', async () => {
+      const deps = recordingDeps(async (endpoint) => {
+        if (endpoint === 'user') {
+          throw new Error('gh: Resource not accessible by integration (HTTP 403)')
+        }
+        throw new Error(`unexpected endpoint: ${endpoint}`)
+      })
+      expect(await main(['--pr', 'octo/demo#7', '--role', 'プランナー'], deps)).toBe(EXIT_USAGE)
+      expect(deps.err.join('')).toContain('(gh: Resource not accessible by integration (HTTP 403))')
+      expect(deps.err.join('')).toContain('--login <呼びかけに使う login> を指定してください')
+      expect(deps.out).toEqual([])
+    })
+
+    it('--login を指定すれば gh api user を呼ばない', async () => {
+      const calls: string[] = []
+      const gh = fakeGh(prEndpoints(() => [issueCommentFixture(2, '@octo プランナー 相談')]))
+      const deps = recordingDeps(async (endpoint) => {
+        calls.push(endpoint)
+        return gh(endpoint)
+      }, Date.parse(testSince))
+      const argv = [
+        '--pr',
+        'octo/demo#7',
+        '--role',
+        'プランナー',
+        '--login',
+        'octo',
+        '--timeout',
+        '600',
+      ]
+      expect(await main(argv, deps)).toBe(EXIT_MATCHED)
+      expect(calls).not.toContain('user')
+    })
+
     it('引数エラーは usage を出して 2 を返す', async () => {
       const deps = recordingDeps(fakeGh({}))
       expect(await main(['--pr', 'octo/demo#7'], deps)).toBe(EXIT_USAGE)
